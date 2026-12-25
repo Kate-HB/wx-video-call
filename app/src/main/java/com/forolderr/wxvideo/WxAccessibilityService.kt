@@ -66,7 +66,13 @@ class WxAccessibilityService : AccessibilityService() {
             }
         })
         pick("校准 ${step.ordinal + 1}/7：${step.instruction}\n联系人：$contact", back) { x, y ->
-            val frame = wechatFrame() ?: run { abort("请在微信窗口内校准"); return@pick }
+            val frames = wechatFrames()
+            val frame = frames.firstOrNull { it.contains(x, y) } ?: run {
+                Log.d(TAG, "pick ($x,$y) frames=$frames windows=${windows.size}")
+                logWindows(windows, "calibrate-miss")
+                abort(if (frames.isEmpty()) "请在微信窗口内校准" else "位置不在微信窗口内，请重新校准")
+                return@pick
+            }
             val point = CalibratedPoint.capture(x, y, frame)
                 ?: run { abort("位置不在微信窗口内，请重新校准"); return@pick }
             captured[step] = point
@@ -92,7 +98,7 @@ class WxAccessibilityService : AccessibilityService() {
 
     private fun resetToMain(attempt: Int = 0) {
         if (!busy) return
-        if (wechatFrame() != null) {
+        if (wechatFrames().isNotEmpty()) {
             // CallFlowActivity launches WeChat with CLEAR_TOP, so the main page is showing.
             enter(CallStep.SEARCH)
             return
@@ -123,8 +129,8 @@ class WxAccessibilityService : AccessibilityService() {
         if (!busy || phase != expectedPhase) return
         if (overlay.showing) return
         val now = SystemClock.elapsedRealtime()
-        val frame = wechatFrame()
-        if (frame == null) {
+        val frames = wechatFrames()
+        if (frames.isEmpty()) {
             if (now >= deadline) abort("微信不在前台或窗口已变化，请重新开始")
             else later(500) { poll(step, deadline, expectedPhase) }
             return
@@ -138,7 +144,7 @@ class WxAccessibilityService : AccessibilityService() {
             else later(700) { poll(step, deadline, expectedPhase) }
             return
         }
-        if (target.point.resolve(frame) == null) {
+        if (frames.none { target.point.resolve(it) != null }) {
             abort("微信窗口布局已变化，请重新校准当前联系人")
             return
         }
@@ -185,7 +191,10 @@ class WxAccessibilityService : AccessibilityService() {
     private fun manual(step: CallStep, instruction: String) {
         if (step == CallStep.CONFIRM && dryRun) { abort("试运行禁止拨号"); return }
         pick(instruction) { x, y ->
-            val frame = wechatFrame() ?: run { abort("微信不在前台"); return@pick }
+            val frames = wechatFrames()
+            val frame = frames.firstOrNull { it.contains(x, y) } ?: run {
+                abort(if (frames.isEmpty()) "微信不在前台" else "点击位置不在微信窗口内"); return@pick
+            }
             val point = CalibratedPoint.capture(x, y, frame)
                 ?: run { abort("点击位置不在微信窗口内"); return@pick }
             later(150) { dispatch(point, clickDuration(step)) { advanced(step) } }
@@ -193,9 +202,9 @@ class WxAccessibilityService : AccessibilityService() {
     }
 
     private fun dispatch(point: CalibratedPoint, duration: Long, next: () -> Unit) {
-        val frame = wechatFrame()
+        val frames = wechatFrames()
         if (store.signature() != calibrationSignature) { abort("显示或微信配置已变化，请重新开始并校准"); return }
-        if (!busy || frame == null || point.resolve(frame) == null) { abort("窗口已变化，已停止点击"); return }
+        if (!busy || frames.none { point.resolve(it) != null }) { abort("窗口已变化，已停止点击"); return }
         val gesture = GestureDescription.Builder().addStroke(
             GestureDescription.StrokeDescription(Path().apply { moveTo(point.x, point.y) }, 0, duration)).build()
         val token = generation
@@ -252,8 +261,13 @@ class WxAccessibilityService : AccessibilityService() {
         CallStep.CONFIRM -> 400L
     }
 
-    private fun wechatWindow(): AccessibilityWindowInfo? {
-        if (getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked) return null
+    /**
+     * All WeChat application windows. Tablets / foldables in landscape can split WeChat into
+     * two panes (e.g. Huawei parallel view), so a single "largest window" frame rejects taps
+     * and calibrated points that belong to the other pane.
+     */
+    private fun wechatFrames(): List<ScreenFrame> {
+        if (getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked) return emptyList()
         val current = windows
         fun belongsToWechat(window: AccessibilityWindowInfo): Boolean {
             val owner = window.root?.packageName?.toString()
@@ -270,21 +284,50 @@ class WxAccessibilityService : AccessibilityService() {
         }
         if (blocked) {
             if (overlay.showing) logWindows(current, "blocked")
-            return null
+            return emptyList()
         }
-        // Vendor paste toolbars (Huawei HwFloatingToolbar) are extra WeChat windows that take focus.
-        // Pick the largest WeChat application window so they cannot replace the main frame.
-        return current.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && belongsToWechat(it) }
-            .maxByOrNull { windowArea(it) }
-            ?: current.firstOrNull {
+        val wechatWindows = current
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && belongsToWechat(it) }
+        val rects = wechatWindows.map { window ->
+            Rect().also { window.getBoundsInScreen(it) }
+        }.filter { it.width() > 0 && it.height() > 0 }
+        if (rects.isEmpty()) {
+            current.firstOrNull {
                 it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.id == observedWechatWindow
-            }?.also { logWindows(current, "fallback") }
-            ?: run { if (overlay.showing) logWindows(current, "none"); null }
+            }?.let { window ->
+                val r = Rect().also { window.getBoundsInScreen(it) }
+                ScreenFrame(r.left, r.top, r.right, r.bottom)
+                    .takeIf { it.width > 0 && it.height > 0 }
+                    ?.let { Log.d(TAG, "windows=fallback frame=$it"); return listOf(it) }
+            }
+            if (overlay.showing) logWindows(current, "none")
+        }
+        // Vendor parallel view (e.g. Huawei tablets in landscape) splits WeChat into panes but
+        // only exposes one pane as an accessibility window. The other pane is still WeChat and
+        // no other app window shares the screen, so the whole display belongs to WeChat.
+        val hasOtherApp = current.any {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && !belongsToWechat(it)
+        }
+        val display = screenSize()
+        if (!hasOtherApp && wechatWindows.any { it.isActive || it.isFocused }) {
+            val spansParallelPane = rects.any { r ->
+                (r.top == 0 && r.bottom == display.second && (r.left > 0 || r.right < display.first)) ||
+                    (r.left == 0 && r.right == display.first && (r.top > 0 || r.bottom < display.second))
+            }
+            if (spansParallelPane) {
+                return listOf(ScreenFrame(0, 0, display.first, display.second))
+            }
+        }
+        return rects.map { ScreenFrame(it.left, it.top, it.right, it.bottom) }.distinct()
     }
 
-    private fun windowArea(window: AccessibilityWindowInfo): Long = Rect().also {
-        window.getBoundsInScreen(it)
-    }.let { it.width().toLong() * it.height() }
+    @Suppress("DEPRECATION")
+    private fun screenSize(): Pair<Int, Int> {
+        val metrics = android.util.DisplayMetrics()
+        getSystemService(android.view.WindowManager::class.java)
+            .defaultDisplay.getRealMetrics(metrics)
+        return metrics.widthPixels to metrics.heightPixels
+    }
 
     private fun logWindows(list: List<AccessibilityWindowInfo>, reason: String) {
         Log.d(TAG, "windows=$reason")
@@ -293,13 +336,6 @@ class WxAccessibilityService : AccessibilityService() {
             Log.d(TAG, "  id=${it.id} type=${it.type} active=${it.isActive} focused=${it.isFocused} " +
                 "layer=${it.layer} owner=${it.root?.packageName} bounds=$r")
         }
-    }
-
-    private fun wechatFrame(): ScreenFrame? {
-        val rect = Rect()
-        val window = wechatWindow() ?: return null
-        window.getBoundsInScreen(rect)
-        return ScreenFrame(rect.left, rect.top, rect.right, rect.bottom).takeIf { it.width > 0 && it.height > 0 }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

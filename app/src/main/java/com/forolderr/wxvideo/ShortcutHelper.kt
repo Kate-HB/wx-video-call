@@ -3,9 +3,12 @@ package com.forolderr.wxvideo
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
@@ -29,22 +32,30 @@ object ShortcutHelper {
         val shortcut = ShortcutInfoCompat.Builder(context, id)
             .setShortLabel(name)
             .setLongLabel("微信视频 · $name")
-            .setIcon(IconCompat.createWithBitmap(makeIcon(name)))
+            .setIcon(IconCompat.createWithBitmap(makeIcon(context, name)))
             .setIntent(intent)
             .build()
         ShortcutManagerCompat.requestPinShortcut(context, shortcut, null)
     }
 
-    private fun makeIcon(name: String, size: Int = 288): Bitmap {
+    private fun makeIcon(context: Context, name: String, size: Int = 288): Bitmap {
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val rect = RectF(0f, 0f, size.toFloat(), size.toFloat())
+
+        val avatar = AvatarStore.load(context, name)?.let {
+            Bitmap.createScaledBitmap(it, size, size, true)
+        }
+        if (avatar != null) {
+            paint.shader = BitmapShader(avatar, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            c.drawRoundRect(rect, size * 0.24f, size * 0.24f, paint)
+            paint.shader = null
+            return bmp
+        }
 
         paint.color = BG_COLORS[(name.hashCode() and 0x7FFFFFFF) % BG_COLORS.size]
-        c.drawRoundRect(
-            0f, 0f, size.toFloat(), size.toFloat(),
-            size * 0.24f, size * 0.24f, paint
-        )
+        c.drawRoundRect(rect, size * 0.24f, size * 0.24f, paint)
 
         val label = name.take(3)
         paint.color = Color.WHITE
