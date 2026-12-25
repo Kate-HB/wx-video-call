@@ -13,8 +13,11 @@ import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -57,6 +60,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -85,6 +90,11 @@ fun AddShortcutScreen(modifier: Modifier = Modifier) {
     var name by remember { mutableStateOf("") }
     var advanced by remember { mutableStateOf(false) }
     var calibrated by remember { mutableStateOf(CalibrationStore(context).hasCalibration()) }
+    var avatarVersion by remember { mutableStateOf(0) }
+    val avatarPreview = remember(name, avatarVersion) {
+        val contact = name.trim()
+        if (contact.isEmpty()) null else AvatarStore.load(context, contact)?.asImageBitmap()
+    }
 
     // Calibration state changes when the user comes back from the calibration flow.
     DisposableEffect(context) {
@@ -102,6 +112,18 @@ fun AddShortcutScreen(modifier: Modifier = Modifier) {
     fun requireName(): String? {
         if (name.isBlank()) { toast("先输入联系人名字"); return null }
         return name.trim()
+    }
+
+    val pickAvatar = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val contact = name.trim()
+        if (uri == null || contact.isEmpty()) return@rememberLauncherForActivityResult
+        if (AvatarStore.save(context, contact, uri)) {
+            WxWidgetProvider.refreshContact(context, contact)
+            avatarVersion++
+            toast("头像已保存，桌面组件会显示这张照片")
+        } else {
+            toast("图片读取失败，请换一张")
+        }
     }
 
     Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -134,7 +156,33 @@ fun AddShortcutScreen(modifier: Modifier = Modifier) {
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (avatarPreview != null) {
+                            Image(
+                                bitmap = avatarPreview,
+                                contentDescription = "联系人头像",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(56.dp).clip(RoundedCornerShape(14.dp))
+                            )
+                            Spacer(Modifier.width(12.dp))
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                requireName() ?: return@OutlinedButton
+                                pickAvatar.launch("image/*")
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.heightIn(min = 46.dp)
+                        ) { Text(if (avatarPreview != null) "更换头像" else "选择头像（可选）") }
+                        if (avatarPreview == null) {
+                            Spacer(Modifier.width(10.dp))
+                            Text("不识字老人建议选照片",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
                     Button(
                         onClick = { requireName()?.let { ShortcutHelper.addShortcut(context, it) } },
                         shape = RoundedCornerShape(16.dp),
